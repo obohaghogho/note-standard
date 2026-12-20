@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Heart, MessageCircle, Bookmark, Share2, Play, UserPlus, Check, Sparkles, Trash2, Eye, BadgeCheck, VolumeX } from 'lucide-react';
-import { API_URL } from '../../lib/api';
+import { API_URL, getTabAuthToken } from '../../lib/api';
 import { toggleLike, toggleBookmark } from '../../services/communityService';
 
 /**

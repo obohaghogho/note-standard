@@ -9,6 +9,7 @@ import { SpaceAIAssistant } from '../../components/community/spaces/SpaceAIAssis
 import { SpaceWiki } from '../../components/community/spaces/SpaceWiki';
 import { SpaceModeratorDash } from '../../components/community/spaces/SpaceModeratorDash';
 import { FeedContent } from '../../components/community/FeedContent';
+import { getTabAuthToken } from '../../utils/accountManager';
 
 export default function SpacePage() {
   const { spaceId } = useParams<{ spaceId: string }>();

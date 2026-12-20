@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Card } from '../../components/common/Card';
 import { Button } from '../../components/common/Button';
 import { Loader2, TrendingUp, Users, FileText, Lock, Radio, Sparkles, BookOpen, UserPlus, ShieldAlert } from 'lucide-react';
-import { API_URL } from '../../lib/api';
+import { API_URL, getTabAuthToken } from '../../lib/api';
 import { useSocket } from '../../context/SocketContext';
 import { UniversalPostCard } from '../../components/community/UniversalPostCard';
 import {

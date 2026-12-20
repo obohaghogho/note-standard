@@ -13,6 +13,7 @@ import ReactQuill from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
 import axios from 'axios';
 import { safeRandomUUID } from '../../utils/uuid';
+import { getTabAuthToken } from '../../utils/accountManager';
 
 import type { Note } from '../../types/note';
 import { ChecklistModule, type ChecklistItem } from './ChecklistModule';

@@ -12,7 +12,7 @@ import {
   uploadMediaFile,
 } from '../../services/communityService';
 
-import { API_URL } from '../../lib/api';
+import { API_URL, getTabAuthToken } from '../../lib/api';
 
 const CATEGORIES = ['General', 'Technology', 'Business', 'Science', 'Education', 'Health', 'Finance', 'Design', 'Career', 'Other'];
 const MAX_CHARS = 5000;
