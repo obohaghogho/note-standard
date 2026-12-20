@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { X, Upload, Video, Sparkles, Loader2, AlertCircle } from 'lucide-react';
-import { API_URL } from '../../lib/api';
+import { API_URL, getTabAuthToken } from '../../lib/api';
 
 interface ReelUploadModalProps {
   onClose: () => void;

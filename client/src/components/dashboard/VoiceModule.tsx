@@ -3,6 +3,7 @@ import { VoiceRecorder } from '../chat/VoiceRecorder';
 import { Mic, Download, Trash2, Loader2, Music } from 'lucide-react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import { getTabAuthToken } from '../../utils/accountManager';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 

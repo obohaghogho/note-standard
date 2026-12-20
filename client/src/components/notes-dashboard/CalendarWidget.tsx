@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import axios from "axios";
 import { ChevronLeft, ChevronRight, Calendar as CalIcon } from "lucide-react";
+import { getTabAuthToken } from "../../utils/accountManager";
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 

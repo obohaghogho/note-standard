@@ -3,6 +3,7 @@ import { useNotesDashboard } from "../../context/NotesDashboardContext";
 import { Sparkles, Archive, ArrowRight, FolderPlus } from "lucide-react";
 import toast from "react-hot-toast";
 import axios from "axios";
+import { getTabAuthToken } from "../../utils/accountManager";
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 

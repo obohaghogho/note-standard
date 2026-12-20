@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import axios from "axios";
 import { Search, Loader2, FileText, CornerDownLeft, Sparkles } from "lucide-react";
 import { supabase } from "../../lib/supabaseSafe";
+import { getTabAuthToken } from "../../utils/accountManager";
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 

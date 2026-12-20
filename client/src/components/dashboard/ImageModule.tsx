@@ -2,6 +2,7 @@ import React, { useRef, useState, useEffect } from 'react';
 import { UploadCloud, Loader2, Image as ImageIcon, Trash2, Download } from 'lucide-react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import { getTabAuthToken } from '../../utils/accountManager';
 
 const API_URL = import.meta.env.VITE_API_URL || '';
 
