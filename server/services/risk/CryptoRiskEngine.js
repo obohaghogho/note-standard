@@ -23,6 +23,23 @@ const pool = require('../../config/pgPool');
 const Decimal = require('decimal.js');
 const logger = require('../../utils/logger');
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ALLOWED_WALLET_STATES = new Set(['ACTIVE', 'FROZEN', 'REVIEW', 'SUSPENDED', 'CLOSED']);
+
+function normalizeUuid(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!UUID_REGEX.test(trimmed)) return null;
+  return trimmed.toLowerCase();
+}
+
+function createRiskError(code, statusCode) {
+  const err = new Error(code);
+  err.code = code;
+  err.statusCode = statusCode;
+  return err;
+}
+
 class CryptoRiskEngine {
   /**
    * Evaluate a withdrawal request for risk compliance.
@@ -172,57 +189,107 @@ class CryptoRiskEngine {
   }
 
   /**
-   * Record admin multi-signature approval action
+   * Record admin multi-signature approval action.
+   * Withdrawal rejection is intentionally disabled pending separate Ledger unlock design.
    */
-  async recordAdminApproval({ transactionId, adminId, action, reason = null, ipAddress = null }) {
-    const client = await pool.connect();
-    const upAction = String(action).toUpperCase();
-
-    if (!['APPROVED', 'REJECTED'].includes(upAction)) {
-      throw new Error('INVALID_APPROVAL_ACTION');
+  async recordAdminApproval({ transactionId, adminId, action, reason = null, ipAddress = null } = {}) {
+    const normalizedTxId = normalizeUuid(transactionId);
+    if (!normalizedTxId) {
+      throw createRiskError('INVALID_APPROVAL_INPUT', 400);
     }
+
+    const normalizedAdminId = normalizeUuid(adminId);
+    if (!normalizedAdminId) {
+      throw createRiskError('ADMIN_AUTHORIZATION_REQUIRED', 403);
+    }
+
+    const upAction = typeof action === 'string' ? action.trim().toUpperCase() : '';
+    if (!['APPROVED', 'REJECTED'].includes(upAction)) {
+      throw createRiskError('INVALID_APPROVAL_ACTION', 400);
+    }
+
+    // Fail closed before acquiring a database connection.
+    if (upAction === 'REJECTED') {
+      throw createRiskError('REJECTION_DISABLED_PENDING_UNLOCK_DESIGN', 409);
+    }
+
+    if (reason !== null && reason !== undefined && typeof reason !== 'string') {
+      throw createRiskError('INVALID_APPROVAL_INPUT', 400);
+    }
+    const safeReason = reason === undefined ? null : reason;
+    const safeIp = typeof ipAddress === 'string' ? ipAddress.slice(0, 45) : null;
+
+    const client = await pool.connect();
+    let txOpen = false;
 
     try {
       await client.query('BEGIN');
+      txOpen = true;
+
+      // Lock ordering: profiles (FOR SHARE) -> crypto_transactions (FOR UPDATE)
+      const adminRes = await client.query(
+        `SELECT id, role, status FROM public.profiles WHERE id = $1 FOR SHARE`,
+        [normalizedAdminId]
+      );
+      const adminProfile = adminRes.rows[0];
+      if (!adminProfile || adminProfile.role !== 'admin' || adminProfile.status !== 'active') {
+        throw createRiskError('ADMIN_AUTHORIZATION_REQUIRED', 403);
+      }
 
       const txRes = await client.query(
         `SELECT * FROM public.crypto_transactions WHERE id = $1 FOR UPDATE`,
-        [transactionId]
+        [normalizedTxId]
       );
-      if (txRes.rows.length === 0) throw new Error('TRANSACTION_NOT_FOUND');
+      if (txRes.rows.length === 0) {
+        throw createRiskError('TRANSACTION_NOT_FOUND', 404);
+      }
       const tx = txRes.rows[0];
 
-      if (tx.approval_status === 'APPROVED' || tx.status === 'COMPLETED') {
-        await client.query('COMMIT');
-        return { success: true, transaction: tx, message: 'Transaction already finalized.' };
+      if (tx.type !== 'WITHDRAWAL') {
+        throw createRiskError('INVALID_TRANSACTION_TYPE', 409);
+      }
+
+      if (tx.status !== 'PENDING_APPROVAL' || tx.approval_status !== 'PENDING_APPROVAL') {
+        throw createRiskError('INVALID_APPROVAL_STATE', 409);
+      }
+
+      if (!Number.isInteger(tx.required_approvals) || tx.required_approvals < 1) {
+        throw createRiskError('INVALID_REQUIRED_APPROVALS', 409);
+      }
+
+      const normalizedOwnerId = normalizeUuid(tx.user_id);
+      if (!normalizedOwnerId) {
+        throw createRiskError('INVALID_APPROVAL_STATE', 409);
+      }
+      if (normalizedOwnerId === normalizedAdminId) {
+        throw createRiskError('SELF_APPROVAL_FORBIDDEN', 403);
+      }
+
+      const existingVoteRes = await client.query(
+        `SELECT id, action FROM public.crypto_payout_approvals
+         WHERE transaction_id = $1 AND admin_id = $2
+         LIMIT 1`,
+        [normalizedTxId, normalizedAdminId]
+      );
+      if (existingVoteRes.rows.length > 0) {
+        throw createRiskError('DUPLICATE_APPROVAL_ACTION', 409);
       }
 
       // Record approval log
       await client.query(
         `INSERT INTO public.crypto_payout_approvals (transaction_id, admin_id, action, reason, ip_address)
          VALUES ($1, $2, $3, $4, $5)`,
-        [transactionId, adminId, upAction, reason, ipAddress]
+        [normalizedTxId, normalizedAdminId, upAction, safeReason, safeIp]
       );
-
-      if (upAction === 'REJECTED') {
-        const updatedTx = await client.query(
-          `UPDATE public.crypto_transactions
-           SET status = 'CANCELLED', approval_status = 'REJECTED', updated_at = NOW()
-           WHERE id = $1 RETURNING *`,
-          [transactionId]
-        );
-        await client.query('COMMIT');
-        return { success: true, transaction: updatedTx.rows[0], status: 'REJECTED' };
-      }
 
       // Count distinct admin approvals
       const countRes = await client.query(
         `SELECT COUNT(DISTINCT admin_id) FROM public.crypto_payout_approvals
          WHERE transaction_id = $1 AND action = 'APPROVED'`,
-        [transactionId]
+        [normalizedTxId]
       );
       const currentApprovals = parseInt(countRes.rows[0].count, 10);
-      const required = tx.required_approvals || 1;
+      const required = tx.required_approvals;
 
       let newApprovalStatus = tx.approval_status;
       let newStatus = tx.status;
@@ -236,14 +303,21 @@ class CryptoRiskEngine {
         `UPDATE public.crypto_transactions
          SET approvals_count = $1, approval_status = $2, status = $3, updated_at = NOW()
          WHERE id = $4 RETURNING *`,
-        [currentApprovals, newApprovalStatus, newStatus, transactionId]
+        [currentApprovals, newApprovalStatus, newStatus, normalizedTxId]
       );
 
       await client.query('COMMIT');
-      logger.info(`[CryptoRiskEngine] Admin ${adminId} ${upAction} tx ${transactionId}. Approvals: ${currentApprovals}/${required}`);
+      txOpen = false;
+      logger.info(`[CryptoRiskEngine] Admin ${normalizedAdminId} ${upAction} tx ${normalizedTxId}. Approvals: ${currentApprovals}/${required}`);
       return { success: true, transaction: updatedTx.rows[0], currentApprovals, requiredApprovals: required };
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (txOpen) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackErr) {
+          logger.error(`[CryptoRiskEngine] Rollback failed: ${rollbackErr.message}`);
+        }
+      }
       throw err;
     } finally {
       client.release();
@@ -253,29 +327,97 @@ class CryptoRiskEngine {
   /**
    * Change user wallet state (ACTIVE, FROZEN, REVIEW, SUSPENDED, CLOSED)
    */
-  async updateWalletState(userId, currency, newState, adminId = null, reason = null) {
-    const upState = String(newState).toUpperCase();
-    if (!['ACTIVE', 'FROZEN', 'REVIEW', 'SUSPENDED', 'CLOSED'].includes(upState)) {
-      throw new Error('INVALID_WALLET_STATE');
+  async updateWalletState(userId, currency, newState, adminId = null, reason = null, ipAddress = null) {
+    const normalizedUserId = normalizeUuid(userId);
+    if (!normalizedUserId) {
+      throw createRiskError('INVALID_WALLET_STATE_INPUT', 400);
     }
 
-    const res = await pool.query(
-      `UPDATE public.crypto_wallets
-       SET status = $1, version = version + 1, updated_at = NOW()
-       WHERE user_id = $2 AND currency = $3
-       RETURNING *`,
-      [upState, userId, String(currency).toUpperCase()]
-    );
+    const upCurrency = typeof currency === 'string' ? currency.trim().toUpperCase() : '';
+    if (!upCurrency) {
+      throw createRiskError('INVALID_WALLET_STATE_INPUT', 400);
+    }
 
-    if (res.rows.length === 0) throw new Error('WALLET_NOT_FOUND');
+    const upState = typeof newState === 'string' ? newState.trim().toUpperCase() : '';
+    if (!ALLOWED_WALLET_STATES.has(upState)) {
+      throw createRiskError('INVALID_WALLET_STATE', 400);
+    }
 
-    await pool.query(
-      `INSERT INTO public.crypto_audit_logs (user_id, action, entity_type, entity_id, details)
-       VALUES ($1, 'WALLET_STATE_CHANGE', 'crypto_wallets', $2, $3)`,
-      [userId, res.rows[0].id, JSON.stringify({ old_status: res.rows[0].status, new_status: upState, admin_id: adminId, reason })]
-    );
+    const normalizedAdminId = normalizeUuid(adminId);
+    if (!normalizedAdminId) {
+      throw createRiskError('ADMIN_AUTHORIZATION_REQUIRED', 403);
+    }
 
-    return res.rows[0];
+    if (reason !== null && reason !== undefined && typeof reason !== 'string') {
+      throw createRiskError('INVALID_WALLET_STATE_INPUT', 400);
+    }
+    const safeReason = reason === undefined ? null : reason;
+    const safeIp = typeof ipAddress === 'string' ? ipAddress.slice(0, 45) : null;
+
+    const client = await pool.connect();
+    let txOpen = false;
+
+    try {
+      await client.query('BEGIN');
+      txOpen = true;
+
+      // Lock ordering: profiles (FOR SHARE) -> crypto_wallets (FOR UPDATE)
+      const adminRes = await client.query(
+        `SELECT id, role, status FROM public.profiles WHERE id = $1 FOR SHARE`,
+        [normalizedAdminId]
+      );
+      const adminProfile = adminRes.rows[0];
+      if (!adminProfile || adminProfile.role !== 'admin' || adminProfile.status !== 'active') {
+        throw createRiskError('ADMIN_AUTHORIZATION_REQUIRED', 403);
+      }
+
+      const walletRes = await client.query(
+        `SELECT id, status FROM public.crypto_wallets
+         WHERE user_id = $1 AND currency = $2
+         FOR UPDATE`,
+        [normalizedUserId, upCurrency]
+      );
+      if (walletRes.rows.length === 0) {
+        throw createRiskError('WALLET_NOT_FOUND', 404);
+      }
+
+      const previousStatus = walletRes.rows[0].status;
+      const walletId = walletRes.rows[0].id;
+
+      const updateRes = await client.query(
+        `UPDATE public.crypto_wallets
+         SET status = $1, version = version + 1, updated_at = NOW()
+         WHERE id = $2
+         RETURNING *`,
+        [upState, walletId]
+      );
+
+      await client.query(
+        `INSERT INTO public.crypto_audit_logs (user_id, action, entity_type, entity_id, details, ip_address)
+         VALUES ($1, 'WALLET_STATE_CHANGE', 'crypto_wallets', $2, $3, $4)`,
+        [
+          normalizedUserId,
+          walletId,
+          JSON.stringify({ old_status: previousStatus, new_status: upState, admin_id: normalizedAdminId, reason: safeReason }),
+          safeIp
+        ]
+      );
+
+      await client.query('COMMIT');
+      txOpen = false;
+      return updateRes.rows[0];
+    } catch (err) {
+      if (txOpen) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackErr) {
+          logger.error(`[CryptoRiskEngine] Rollback failed: ${rollbackErr.message}`);
+        }
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }
 

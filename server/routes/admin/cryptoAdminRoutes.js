@@ -7,11 +7,39 @@ const cryptoRiskEngine = require('../../services/risk/CryptoRiskEngine');
 const cryptoCustodySyncWorker = require('../../workers/CryptoCustodySyncWorker');
 const cryptoReconciliationEngine = require('../../services/reconciliation/CryptoReconciliationEngine');
 const pool = require('../../config/pgPool');
-const { requireAuth, requireAdmin } = require('../../middleware/authMiddleware');
+const requireActiveCryptoAdmin = require('../../middleware/requireActiveCryptoAdmin');
 const logger = require('../../utils/logger');
 
-// Enforce authentication on all admin crypto routes
-router.use(requireAuth);
+const CLIENT_SAFE_ERROR_STATUS = Object.freeze({
+  TRANSACTION_ID_AND_ACTION_REQUIRED: 400,
+  INVALID_APPROVAL_INPUT: 400,
+  INVALID_APPROVAL_ACTION: 400,
+  ADMIN_AUTHORIZATION_REQUIRED: 403,
+  SELF_APPROVAL_FORBIDDEN: 403,
+  TRANSACTION_NOT_FOUND: 404,
+  INVALID_TRANSACTION_TYPE: 409,
+  INVALID_APPROVAL_STATE: 409,
+  INVALID_REQUIRED_APPROVALS: 409,
+  DUPLICATE_APPROVAL_ACTION: 409,
+  REJECTION_DISABLED_PENDING_UNLOCK_DESIGN: 409
+});
+
+function sendSafeError(res, err, fallbackMessage = 'Internal server error') {
+  const code = err && typeof err.code === 'string' ? err.code : null;
+  if (code && Object.prototype.hasOwnProperty.call(CLIENT_SAFE_ERROR_STATUS, code)) {
+    return res.status(CLIENT_SAFE_ERROR_STATUS[code]).json({
+      success: false,
+      error: code
+    });
+  }
+  return res.status(500).json({
+    success: false,
+    error: fallbackMessage
+  });
+}
+
+// Enforce authenticated, active, full-admin authorization on all admin crypto routes
+router.use(requireActiveCryptoAdmin);
 
 /**
  * GET /api/admin/crypto/custody
@@ -53,7 +81,7 @@ router.get('/custody', async (req, res) => {
     });
   } catch (err) {
     logger.error(`[GET /api/admin/crypto/custody] Error: ${err.message}`);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
@@ -67,7 +95,7 @@ router.post('/sync', async (req, res) => {
     res.json({ success: true, balances });
   } catch (err) {
     logger.error(`[POST /api/admin/crypto/sync] Error: ${err.message}`);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
@@ -87,20 +115,23 @@ router.get('/approvals', async (req, res) => {
     res.json({ success: true, pendingApprovals: resApprovals.rows });
   } catch (err) {
     logger.error(`[GET /api/admin/crypto/approvals] Error: ${err.message}`);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
 /**
  * POST /api/admin/crypto/approvals/action
- * Submit admin multi-sig approval or rejection
+ * Submit admin multi-sig approval (rejection disabled pending separate Ledger unlock design)
  */
 router.post('/approvals/action', async (req, res) => {
   try {
-    const adminId = req.user.id;
-    const { transactionId, action, reason } = req.body;
+    const adminId = req.user?.id;
+    if (typeof adminId !== 'string' || adminId.trim().length === 0) {
+      return res.status(401).json({ success: false, error: 'Authentication required' });
+    }
+    const { transactionId, action, reason } = req.body || {};
     if (!transactionId || !action) {
-      return res.status(400).json({ success: false, error: "TRANSACTION_ID_AND_ACTION_REQUIRED" });
+      return res.status(400).json({ success: false, error: 'TRANSACTION_ID_AND_ACTION_REQUIRED' });
     }
 
     const result = await cryptoRiskEngine.recordAdminApproval({
@@ -114,7 +145,7 @@ router.post('/approvals/action', async (req, res) => {
     res.json({ success: true, result });
   } catch (err) {
     logger.error(`[POST /api/admin/crypto/approvals/action] Error: ${err.message}`);
-    res.status(400).json({ success: false, error: err.message });
+    return sendSafeError(res, err, 'Internal server error');
   }
 });
 
@@ -129,7 +160,7 @@ router.get('/reconciliation', async (req, res) => {
     res.json({ success: true, reports: reportsRes.rows });
   } catch (err) {
     logger.error(`[GET /api/admin/crypto/reconciliation] Error: ${err.message}`);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
@@ -143,7 +174,7 @@ router.get('/outbox/metrics', async (req, res) => {
     res.json({ success: true, metrics });
   } catch (err) {
     logger.error(`[GET /api/admin/crypto/outbox/metrics] Error: ${err.message}`);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
@@ -202,7 +233,7 @@ router.post('/outbox/replay', async (req, res) => {
     res.json({ success: true, message: `Outbox event ${outboxId} replayed successfully.` });
   } catch (err) {
     logger.error(`[POST /api/admin/crypto/outbox/replay] Error: ${err.message}`);
-    res.status(500).json({ success: false, error: err.message });
+    res.status(500).json({ success: false, error: 'Internal server error' });
   }
 });
 
@@ -251,7 +282,7 @@ router.get('/health', async (req, res) => {
     });
   } catch (err) {
     logger.error(`[GET /api/admin/crypto/health] Error: ${err.message}`);
-    res.status(500).json({ success: false, status: 'UNHEALTHY', error: err.message });
+    res.status(500).json({ success: false, status: 'UNHEALTHY', error: 'Health check failed' });
   }
 });
 
